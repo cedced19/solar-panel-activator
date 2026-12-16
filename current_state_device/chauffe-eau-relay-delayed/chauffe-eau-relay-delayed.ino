@@ -31,7 +31,18 @@ unsigned long timer_prevent_failure = 0;
 unsigned long timer_temperature = 0;
 unsigned long timer_wifi = 0;
 
+unsigned long timer_failure = 0;
+
 unsigned long time_limit = 1000;
+
+// Server discovery
+const uint16_t SERVER_PORT = 8889;
+const char* DEVICE_PATH = "/api/device/id/QQqR9";
+const int MAX_FAILURES = 5; // consecutive failures before scanning the network
+IPAddress serverIP(192, 168, 0, 87); // last known address, tried first
+bool server_found = true;
+int failures = 0;
+int scan_host = 1;
 
 // T law
 // which analog pin to connect
@@ -92,11 +103,70 @@ void zero_crosss_int()  // function to be fired at the zero crossing to dim the 
   //Serial.print("Trig\n");
 }
 
+String serverUrl(IPAddress ip, const char* endpoint) {
+  return "http://" + ip.toString() + ":" + String(SERVER_PORT) + DEVICE_PATH + endpoint;
+}
+
+// Check that the host answers the device endpoint with the expected JSON
+bool isServer(IPAddress ip) {
+  WiFiClient probe;
+  probe.setTimeout(150); // skip unused addresses quickly
+  if (!probe.connect(ip, SERVER_PORT)) {
+    return false;
+  }
+  probe.stop();
+
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(1000); // port is open: allow time to answer
+  if (!http.begin(client, serverUrl(ip, "/advanced/"))) {
+    return false;
+  }
+  bool ok = false;
+  if (http.GET() == 200) {
+    StaticJsonDocument<200> root;
+    DeserializationError error = deserializeJson(root, http.getString());
+    ok = !error && root.containsKey("alpha") && root.containsKey("time_limit");
+  }
+  http.end();
+  return ok;
+}
+
+// Test one address per call so that loop() keeps handling the relay.
+// Assumes a /24 network (255.255.255.0).
+void scanStep() {
+  IPAddress ip = WiFi.localIP();
+  ip[3] = scan_host;
+  if (scan_host == 1) {
+    Serial.print("[SCAN] Scanning the network for the server\n");
+  }
+  scan_host = scan_host >= 254 ? 1 : scan_host + 1;
+
+  if (ip != WiFi.localIP() && isServer(ip)) {
+    serverIP = ip;
+    server_found = true;
+    failures = 0;
+    scan_host = 1;
+    Serial.printf("[SCAN] Server found at %s\n", ip.toString().c_str());
+  }
+}
+
+// Turn off and, after too many consecutive failures, start scanning
+void handleUpdateFailure() {
+  Serial.print("[DECISION] Desactivating\n");
+  safeDeactivate();
+  timer_failure = millis();
+  failures++;
+  if (failures >= MAX_FAILURES) {
+    server_found = false;
+  }
+}
+
 void update() {
     WiFiClient client;
     HTTPClient http;
     Serial.print("[HTTP] begin...\n");
-    if(http.begin(client, "http://192.168.0.87:8889/api/device/id/QQqR9/advanced/")) {
+    if(http.begin(client, serverUrl(serverIP, "/advanced/"))) {
       int httpCode = http.GET();                                                   
       if (httpCode == 200 || httpCode == 304) {
         Serial.printf("[HTTP] GET... code: %d\n", httpCode);
@@ -109,11 +179,11 @@ void update() {
         if (error) {
           Serial.print("[JSON PARSER] deserializeJson() failed: ");
           Serial.println(error.f_str());
-          Serial.print("[DECISION] Desactivating\n");
-          safeDeactivate();
+          handleUpdateFailure();
           return;
         }
         timer = millis();
+        failures = 0;
         time_limit = root["time_limit"];
         int new_dimming = root["alpha"]; 
         if (new_dimming < 3 && new_dimming != 128) {
@@ -136,14 +206,12 @@ void update() {
 
       } else {
         Serial.printf("[HTTP] GET... failed, error: %s\n", http.errorToString(httpCode).c_str());
-        Serial.print("[DECISION] Desactivating\n");
-        safeDeactivate();
+        handleUpdateFailure();
       }
       http.end();
     } else {
       Serial.printf("[HTTP] Unable to connect\n");
-      Serial.print("[DECISION] Desactivating\n");
-      safeDeactivate();
+      handleUpdateFailure();
     }
 }
 
@@ -250,7 +318,7 @@ void getTemperature() {
   Serial.println(" degree celsius");
   dtostrf(temperature, 4, 2, temperatureString);
   snprintf(params, 100, "var=%s", temperatureString);
-  httpTemp.begin(clientTemp, "http://192.168.0.87:8889/api/device/id/QQqR9/control-variable/"); // specifie the address
+  httpTemp.begin(clientTemp, serverUrl(serverIP, "/control-variable/")); // specifie the address
   httpTemp.addHeader("Content-Type", "application/x-www-form-urlencoded");
   httpTemp.POST(params);    
   httpTemp.end();
@@ -261,13 +329,17 @@ void loop() {
   handleRelayTransition();
   // wait for WiFi connection
   if ((WiFi.status() == WL_CONNECTED)) {
-    // Update alpha
-    if(millis() > timer + time_limit) {
-      update();
-    }
-    // Update temperature
-    if(millis() > timer_temperature + 120000) { // each 2min = 120000ms
-      getTemperature();
+    if (!server_found) {
+      scanStep();
+    } else {
+      // Update alpha (wait at least 1s after a failure)
+      if(millis() > timer + time_limit && millis() > timer_failure + 1000) {
+        update();
+      }
+      // Update temperature
+      if(millis() > timer_temperature + 120000) { // each 2min = 120000ms
+        getTemperature();
+      }
     }
   } else {
     // check WiFi Status and disconnect if necessary
