@@ -6,6 +6,7 @@
 
 #include <WiFiClient.h>
 #include <ArduinoJson.h>
+#include <EEPROM.h>
 #include "config.h"
 
 int PSM = 05; // D1
@@ -39,10 +40,17 @@ unsigned long time_limit = 1000;
 const uint16_t SERVER_PORT = 8889;
 const char* DEVICE_PATH = "/api/device/id/QQqR9";
 const int MAX_FAILURES = 5; // consecutive failures before scanning the network
-IPAddress serverIP(192, 168, 0, 87); // last known address, tried first
+IPAddress serverIP(192, 168, 0, 87); // default, used when no address is saved in flash
 bool server_found = true;
 int failures = 0;
 int scan_host = 1;
+
+// Server address saved in flash (emulated EEPROM)
+const uint32_t SAVED_MAGIC = 0x534F4C31; // tells a saved address from blank flash
+struct SavedServer {
+  uint32_t magic;
+  uint8_t ip[4];
+};
 
 // T law
 // which analog pin to connect
@@ -75,6 +83,7 @@ void initWiFi() {
 void setup() {
 
   Serial.begin(115200);
+  loadServerIP();
   initWiFi();
   digitalWrite(LED_BUILTIN, HIGH); 
   
@@ -101,6 +110,31 @@ void zero_crosss_int()  // function to be fired at the zero crossing to dim the 
   delayMicroseconds(100);         // triac On propogation delay (for 60Hz use 8.33)
   digitalWrite(PSM, LOW);    // triac Off
   //Serial.print("Trig\n");
+}
+
+// Load the last discovered address, keep the default if there is none
+void loadServerIP() {
+  SavedServer saved;
+  EEPROM.begin(sizeof(SavedServer));
+  EEPROM.get(0, saved);
+  if (saved.magic == SAVED_MAGIC) {
+    serverIP = IPAddress(saved.ip[0], saved.ip[1], saved.ip[2], saved.ip[3]);
+  }
+  Serial.printf("[FLASH] Server address: %s\n", serverIP.toString().c_str());
+}
+
+// Only called after a scan, when the heater is off.
+// The flash is not rewritten if the address is unchanged.
+void saveServerIP() {
+  SavedServer saved;
+  saved.magic = SAVED_MAGIC;
+  for (int i = 0; i < 4; i++) {
+    saved.ip[i] = serverIP[i];
+  }
+  EEPROM.put(0, saved);
+  if (!EEPROM.commit()) {
+    Serial.print("[FLASH] Saving the server address failed\n");
+  }
 }
 
 String serverUrl(IPAddress ip, const char* endpoint) {
@@ -148,6 +182,7 @@ void scanStep() {
     failures = 0;
     scan_host = 1;
     Serial.printf("[SCAN] Server found at %s\n", ip.toString().c_str());
+    saveServerIP();
   }
 }
 
