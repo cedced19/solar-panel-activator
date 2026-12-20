@@ -34,7 +34,8 @@ const char* password = PASSWORD;
 // Letters, digits and '-' only, at most 24 characters.
 const char* HOSTNAME = "chauffe-eau-sanitaire";
 
-// Timers
+// Timers. Always compare as millis() - timer > delay: this stays right
+// when millis() rolls over to 0 (every ~49.7 days).
 unsigned long timer = 0;
 unsigned long timer_prevent_failure = 0;
 unsigned long timer_temperature = 0;
@@ -71,6 +72,10 @@ struct SavedServer {
 #define BCOEFFICIENT 3950
 // the value of the 'other' resistor
 #define SERIESRESISTOR 10000    
+// Plausible temperatures (degrees C). Outside this range the thermistor is
+// disconnected or shorted (both read -273.15) and the value is not sent.
+#define TEMPERATURE_MIN -50
+#define TEMPERATURE_MAX 150
 
 void initWiFi() {
   WiFi.mode(WIFI_STA);
@@ -341,12 +346,14 @@ void handleRelayTransition() {
 
 void getTemperature() {
   char params[100];
-  char temperatureString[6];
+  char temperatureString[16]; // room for any value in the plausible range
   WiFiClient clientTemp;
   HTTPClient httpTemp;
 
   float measure;
   float temperature;
+
+  timer_temperature = millis(); // next reading in 2 min, also after an invalid one
 
   measure = analogRead(THERMISTORPIN);
 
@@ -370,13 +377,16 @@ void getTemperature() {
   Serial.print("Temperature = ");
   Serial.print(temperature);
   Serial.println(" degree celsius");
+  if (isnan(temperature) || temperature < TEMPERATURE_MIN || temperature > TEMPERATURE_MAX) {
+    Serial.print("[TEMPERATURE] Out of range, not sent: thermistor disconnected or shorted?\n");
+    return;
+  }
   dtostrf(temperature, 4, 2, temperatureString);
   snprintf(params, 100, "var=%s", temperatureString);
   httpTemp.begin(clientTemp, serverUrl(serverIP, "/control-variable/")); // specifie the address
   httpTemp.addHeader("Content-Type", "application/x-www-form-urlencoded");
   httpTemp.POST(params);    
   httpTemp.end();
-  timer_temperature = millis();
 }
 
 void loop() {
@@ -388,11 +398,11 @@ void loop() {
       scanStep();
     } else {
       // Update alpha (wait at least 1s after a failure, and for the relay to finish switching)
-      if(!relay_transitioning && millis() > timer + time_limit && millis() > timer_failure + 1000) {
+      if(!relay_transitioning && millis() - timer > time_limit && millis() - timer_failure > 1000) {
         update();
       }
       // Update temperature
-      if(millis() > timer_temperature + 120000) { // each 2min = 120000ms
+      if(millis() - timer_temperature > 120000) { // each 2min = 120000ms
         getTemperature();
       }
     }
@@ -404,14 +414,14 @@ void loop() {
     safeDeactivate();
     // check WiFi Status and disconnect if necessary.
     // Waits for the relay to open: initWiFi() blocks until connected.
-    if (!relay_transitioning && millis() > timer_wifi + 300000) { // each 5min if it fails
+    if (!relay_transitioning && millis() - timer_wifi > 300000) { // each 5min if it fails
       Serial.println("[WIFI] Reconnecting to WiFi...");
       WiFi.disconnect();
       initWiFi();
     }
   }
   // stop each hour to prevent failure
-  if(millis() > timer_prevent_failure + 3600000) {
+  if(millis() - timer_prevent_failure > 3600000) {
     Serial.print("[DECISION] Hourly stop\n");
     safeDeactivate();
     timer_prevent_failure = millis();
