@@ -14,6 +14,12 @@ $tools = Get-ChildItem "$core\hardware\esp8266" | Sort-Object Name | Select-Obje
 $python = Get-ChildItem "$core\tools\python3" -Recurse -Filter python3.exe | Select-Object -First 1 -ExpandProperty FullName
 
 # The EEPROM sector for every 4MB flash layout (eagle.flash.4m*.ld: _EEPROM_start = 0x405FB000)
+# Uploading a sketch keeps it: the sketch is written from 0x0 and stays far below this address.
+# What "Tools > Erase Flash" does to it on upload:
+#   Only Sketch            -> kept
+#   Sketch + WiFi Settings -> kept (erases 0x3FC000-0x400000, right after the EEPROM)
+#   All Flash Contents     -> erased
+# A Flash Size other than 4MB puts the EEPROM elsewhere: change this address to match.
 $address = "0x3FB000"
 $size = 16
 $dump = Join-Path $env:TEMP "esp8266-eeprom.bin"
