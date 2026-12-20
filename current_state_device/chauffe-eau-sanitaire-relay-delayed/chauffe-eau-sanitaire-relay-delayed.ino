@@ -15,10 +15,14 @@ int ZC = 04; // D2
 int relayPin = 12; // D6 (14 corresponding to D5 on some devices) 
 int dimming = 128;  // Dimming level (0-128)  0 = ON, 128 = OFF
 
+// Relay levels on this board, same as chauffe-eau-sanitaire.ino: HIGH closes the relay
+const uint8_t RELAY_OPEN = LOW;    // heater off
+const uint8_t RELAY_CLOSED = HIGH; // heater on
+
 unsigned long relay_transition_time = 0;
 bool relay_transitioning = false;
 int target_dimming = 128;
-bool relay_target_state = HIGH;
+uint8_t relay_target_state = RELAY_OPEN;
 
 
 void ICACHE_RAM_ATTR zero_crosss_int(void);
@@ -104,7 +108,7 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(ZC), zero_crosss_int, RISING);  // Choose the zero cross interrupt
 
   pinMode(relayPin, OUTPUT);
-  digitalWrite(relayPin, HIGH);
+  digitalWrite(relayPin, RELAY_OPEN);
 }
 
 // the interrupt function must take no parameters and return nothing
@@ -271,12 +275,12 @@ void safeDeactivate() {
     // Start transition timer for relay
     relay_transitioning = true;
     relay_transition_time = millis();
-    relay_target_state = HIGH;
+    relay_target_state = RELAY_OPEN;
     
     Serial.print("[RELAY PROTECTION] Dimmer set to 0, waiting before opening relay\n");
   } else {
     // Already off, just ensure relay is open
-    digitalWrite(relayPin, HIGH);
+    digitalWrite(relayPin, RELAY_OPEN);
     relay_transitioning = false;
   }
 }
@@ -285,7 +289,7 @@ void safeDeactivate() {
 void safeActivate(int new_dimming) {
   target_dimming = new_dimming;
   
-  if (digitalRead(relayPin) == HIGH) {
+  if (digitalRead(relayPin) == RELAY_OPEN) {
     // Relay is currently open, need to close it first
     Serial.print("[RELAY PROTECTION] Closing relay first\n");
     
@@ -293,12 +297,12 @@ void safeActivate(int new_dimming) {
     // Keep dimming at safe level until relay settles
     dimming = 128; // Minimum safe value
 
-    digitalWrite(relayPin, LOW);
+    digitalWrite(relayPin, RELAY_CLOSED);
     
     // Start transition timer for dimmer
     relay_transitioning = true;
     relay_transition_time = millis();
-    relay_target_state = LOW;
+    relay_target_state = RELAY_CLOSED;
     
 
   } else {
@@ -314,9 +318,9 @@ void handleRelayTransition() {
     
     // Wait 100ms for relay contacts to settle
     if (elapsed >= 100) {
-      if (relay_target_state == HIGH) {
+      if (relay_target_state == RELAY_OPEN) {
         // Complete deactivation sequence
-        digitalWrite(relayPin, HIGH);
+        digitalWrite(relayPin, RELAY_OPEN);
         Serial.print("[RELAY PROTECTION] Relay opened safely\n");
       } else {
         // Complete activation sequence
@@ -399,7 +403,7 @@ void loop() {
   // stop each hour to prevent failure
   if(millis() > timer_prevent_failure + 3600000) {
     dimming = 128;
-    digitalWrite(relayPin, HIGH);
+    digitalWrite(relayPin, RELAY_OPEN);
     timer_prevent_failure = millis();
   }
 }
