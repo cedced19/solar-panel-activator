@@ -36,7 +36,11 @@ This works from any computer, whatever its firewall.
 
 The board shows up under **Tools > Port** as a network port. Upload as usual: the IDE asks for `OTA_PASSWORD`.
 
-During the upload, the board connects back to the computer. Its firewall must let in connections for the IDE's upload tool (`python3.exe`, under `%LOCALAPPDATA%\Arduino15\packages\esp8266\tools\python3` on Windows). If the upload ends with `No response from device`, the firewall blocked it: use the browser instead.
+During the upload, the board connects back to the computer. Its firewall must let in connections for the IDE's upload tool (`python3.exe`, under `%LOCALAPPDATA%\Arduino15\packages\esp8266\tools\python3` on Windows). If the upload ends with `No response from device`, the firewall blocked it: use the browser instead, or allow the tool through the firewall. On Windows, run this in an elevated PowerShell (adjust the path to your `python3.exe`):
+
+```powershell
+New-NetFirewallRule -DisplayName "Arduino OTA upload (espota)" -Direction Inbound -Action Allow -Protocol TCP -RemoteAddress LocalSubnet -Profile Private -Program "C:\Users\JungC\AppData\Local\Arduino15\packages\esp8266\tools\python3\3.7.2-post1\python3.exe"
+```
 
 The Serial Monitor does not work over WiFi: reading the logs still needs USB.
 
