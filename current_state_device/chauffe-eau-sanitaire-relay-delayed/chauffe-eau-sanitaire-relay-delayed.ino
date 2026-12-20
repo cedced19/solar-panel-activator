@@ -7,6 +7,7 @@
 #include <WiFiClient.h>
 #include <ArduinoJson.h>
 #include <EEPROM.h>
+#include <ESP8266mDNS.h>
 #include "config.h"
 
 int PSM = 05; // D1
@@ -25,6 +26,9 @@ void ICACHE_RAM_ATTR zero_crosss_int(void);
 // WiFi Parameters
 const char* ssid = SSID;
 const char* password = PASSWORD;
+// Name shown in the router's DHCP list, and reachable as chauffe-eau-sanitaire.local (mDNS).
+// Letters, digits and '-' only, at most 24 characters.
+const char* HOSTNAME = "chauffe-eau-sanitaire";
 
 // Timers
 unsigned long timer = 0;
@@ -65,8 +69,9 @@ struct SavedServer {
 #define SERIESRESISTOR 10000    
 
 void initWiFi() {
-  WiFi.begin(ssid, password);
   WiFi.mode(WIFI_STA);
+  WiFi.hostname(HOSTNAME); // before begin(): the DHCP request carries the name
+  WiFi.begin(ssid, password);
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
   WiFi.setAutoReconnect(true);
   WiFi.persistent(true);
@@ -76,7 +81,7 @@ void initWiFi() {
     digitalWrite(LED_BUILTIN, LOW);
     delay(1000);
   }
-  Serial.printf("[WIFI] Connected\n");
+  Serial.printf("[WIFI] Connected as %s, IP %s\n", WiFi.hostname().c_str(), WiFi.localIP().toString().c_str());
   timer_wifi = millis();
 }
 
@@ -85,6 +90,12 @@ void setup() {
   Serial.begin(115200);
   loadServerIP();
   initWiFi();
+  // Started once: it restarts by itself when the WiFi reconnects
+  if (MDNS.begin(HOSTNAME)) {
+    Serial.printf("[MDNS] Reachable as %s.local\n", HOSTNAME);
+  } else {
+    Serial.print("[MDNS] Start failed\n");
+  }
   digitalWrite(LED_BUILTIN, HIGH); 
   
   
@@ -361,6 +372,7 @@ void getTemperature() {
 }
 
 void loop() {
+  MDNS.update(); // answers the .local name queries
   handleRelayTransition();
   // wait for WiFi connection
   if ((WiFi.status() == WL_CONNECTED)) {
