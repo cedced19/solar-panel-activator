@@ -1,0 +1,393 @@
+#include <Arduino.h>
+
+#include <ESP8266WiFi.h>
+
+#include <ESP8266HTTPClient.h>
+
+#include <WiFiClient.h>
+#include <ArduinoJson.h>
+#include <EEPROM.h>
+#include "config.h"
+
+int PSM = 05; // D1
+int ZC = 04; // D2  
+int relayPin = 12; // D6 (14 corresponding to D5 on some devices) 
+int dimming = 128;  // Dimming level (0-128)  0 = ON, 128 = OFF
+
+unsigned long relay_transition_time = 0;
+bool relay_transitioning = false;
+int target_dimming = 128;
+bool relay_target_state = HIGH;
+
+
+void ICACHE_RAM_ATTR zero_crosss_int(void);
+
+// WiFi Parameters
+const char* ssid = SSID;
+const char* password = PASSWORD;
+
+// Timers
+unsigned long timer = 0;
+unsigned long timer_prevent_failure = 0;
+unsigned long timer_temperature = 0;
+unsigned long timer_wifi = 0;
+
+unsigned long timer_failure = 0;
+
+unsigned long time_limit = 1000;
+
+// Server discovery
+const uint16_t SERVER_PORT = 8889;
+const char* DEVICE_PATH = "/api/device/id/1b9d8";
+const int MAX_FAILURES = 5; // consecutive failures before scanning the network
+IPAddress serverIP(192, 168, 0, 87); // default, used when no address is saved in flash
+bool server_found = true;
+int failures = 0;
+int scan_host = 1;
+
+// Server address saved in flash (emulated EEPROM)
+const uint32_t SAVED_MAGIC = 0x534F4C31; // tells a saved address from blank flash
+struct SavedServer {
+  uint32_t magic;
+  uint8_t ip[4];
+};
+
+// T law
+// which analog pin to connect
+#define THERMISTORPIN A0         
+// resistance at 25 degrees C
+#define THERMISTORNOMINAL 10000      
+// temp. for nominal resistance (almost always 25 C)
+#define TEMPERATURENOMINAL 25   
+// The beta coefficient of the thermistor (usually 3000-4000)
+#define BCOEFFICIENT 3950
+// the value of the 'other' resistor
+#define SERIESRESISTOR 10000    
+
+void initWiFi() {
+  WiFi.begin(ssid, password);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(true);
+
+  while (WiFi.status() != WL_CONNECTED) {
+    Serial.printf("[WIFI] Connecting...\n");
+    digitalWrite(LED_BUILTIN, LOW);
+    delay(1000);
+  }
+  Serial.printf("[WIFI] Connected\n");
+  timer_wifi = millis();
+}
+
+void setup() {
+
+  Serial.begin(115200);
+  loadServerIP();
+  initWiFi();
+  digitalWrite(LED_BUILTIN, HIGH); 
+  
+  
+  dimming = 128;
+  pinMode(PSM, OUTPUT);// Set AC Load pin as output
+  attachInterrupt(digitalPinToInterrupt(ZC), zero_crosss_int, RISING);  // Choose the zero cross interrupt
+
+  pinMode(relayPin, OUTPUT);
+  digitalWrite(relayPin, HIGH);
+}
+
+// the interrupt function must take no parameters and return nothing
+void zero_crosss_int()  // function to be fired at the zero crossing to dim the light
+{
+  // Firing angle calculation : 1 full 50Hz wave =1/50=20ms 
+  // Every zerocrossing thus: (50Hz)-> 10ms (1/2 Cycle) For 60Hz => 8.33ms (10.000/120)
+  // 10ms=10000us
+  // (10000us - 10us) / 128 = 75 (Approx) For 60Hz =>65
+
+  int dimtime = (75*dimming);    // For 60Hz =>65    
+  delayMicroseconds(dimtime);    // Off cycle
+  digitalWrite(PSM, HIGH);   // triac firing
+  delayMicroseconds(100);         // triac On propogation delay (for 60Hz use 8.33)
+  digitalWrite(PSM, LOW);    // triac Off
+  //Serial.print("Trig\n");
+}
+
+// Load the last discovered address, keep the default if there is none
+void loadServerIP() {
+  SavedServer saved;
+  EEPROM.begin(sizeof(SavedServer));
+  EEPROM.get(0, saved);
+  if (saved.magic == SAVED_MAGIC) {
+    serverIP = IPAddress(saved.ip[0], saved.ip[1], saved.ip[2], saved.ip[3]);
+  }
+  Serial.printf("[FLASH] Server address: %s\n", serverIP.toString().c_str());
+}
+
+// Only called after a scan, when the heater is off.
+// The flash is not rewritten if the address is unchanged.
+void saveServerIP() {
+  SavedServer saved;
+  saved.magic = SAVED_MAGIC;
+  for (int i = 0; i < 4; i++) {
+    saved.ip[i] = serverIP[i];
+  }
+  EEPROM.put(0, saved);
+  if (!EEPROM.commit()) {
+    Serial.print("[FLASH] Saving the server address failed\n");
+  }
+}
+
+String serverUrl(IPAddress ip, const char* endpoint) {
+  return "http://" + ip.toString() + ":" + String(SERVER_PORT) + DEVICE_PATH + endpoint;
+}
+
+// Check that the host answers the device endpoint with the expected JSON
+bool isServer(IPAddress ip) {
+  WiFiClient probe;
+  probe.setTimeout(150); // skip unused addresses quickly
+  if (!probe.connect(ip, SERVER_PORT)) {
+    return false;
+  }
+  probe.stop();
+
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(1000); // port is open: allow time to answer
+  if (!http.begin(client, serverUrl(ip, "/advanced/"))) {
+    return false;
+  }
+  bool ok = false;
+  if (http.GET() == 200) {
+    StaticJsonDocument<200> root;
+    DeserializationError error = deserializeJson(root, http.getString());
+    ok = !error && root.containsKey("alpha") && root.containsKey("time_limit");
+  }
+  http.end();
+  return ok;
+}
+
+// Test one address per call so that loop() keeps handling the relay.
+// Assumes a /24 network (255.255.255.0).
+void scanStep() {
+  IPAddress ip = WiFi.localIP();
+  ip[3] = scan_host;
+  if (scan_host == 1) {
+    Serial.print("[SCAN] Scanning the network for the server\n");
+  }
+  scan_host = scan_host >= 254 ? 1 : scan_host + 1;
+
+  if (ip != WiFi.localIP() && isServer(ip)) {
+    serverIP = ip;
+    server_found = true;
+    failures = 0;
+    scan_host = 1;
+    Serial.printf("[SCAN] Server found at %s\n", ip.toString().c_str());
+    saveServerIP();
+  }
+}
+
+// Turn off and, after too many consecutive failures, start scanning
+void handleUpdateFailure() {
+  Serial.print("[DECISION] Desactivating\n");
+  safeDeactivate();
+  timer_failure = millis();
+  failures++;
+  if (failures >= MAX_FAILURES) {
+    server_found = false;
+  }
+}
+
+void update() {
+    WiFiClient client;
+    HTTPClient http;
+    Serial.print("[HTTP] begin...\n");
+    if(http.begin(client, serverUrl(serverIP, "/advanced/"))) {
+      int httpCode = http.GET();                                                   
+      if (httpCode == 200 || httpCode == 304) {
+        Serial.printf("[HTTP] GET... code: %d\n", httpCode);
+        // Parsing
+        StaticJsonDocument<200> root;
+        
+        DeserializationError error = deserializeJson(root, http.getString());
+
+        // Test if parsing succeeds.
+        if (error) {
+          Serial.print("[JSON PARSER] deserializeJson() failed: ");
+          Serial.println(error.f_str());
+          handleUpdateFailure();
+          return;
+        }
+        timer = millis();
+        failures = 0;
+        time_limit = root["time_limit"];
+        int new_dimming = root["alpha"]; 
+        if (new_dimming < 3 && new_dimming != 128) {
+          new_dimming = 3;
+        }
+        
+        // Handle state transitions with relay protection
+        if (new_dimming == 128) {
+          // Turning OFF
+          Serial.print("[DECISION] Desactivating\n");
+          safeDeactivate();
+        } else {
+          // Turning ON or changing brightness
+          Serial.print("[DECISION] Activating\n");
+          safeActivate(new_dimming);
+        }
+        Serial.print("[DECISION] Alpha = ");
+        Serial.print(new_dimming);
+        Serial.print("\n");
+
+      } else {
+        Serial.printf("[HTTP] GET... failed, error: %s\n", http.errorToString(httpCode).c_str());
+        handleUpdateFailure();
+      }
+      http.end();
+    } else {
+      Serial.printf("[HTTP] Unable to connect\n");
+      handleUpdateFailure();
+    }
+}
+
+// Safe deactivation: dimmer to 0 first, then relay off
+void safeDeactivate() {
+  if (dimming != 128) {
+    // First reduce dimming to minimum
+    dimming = 128;
+    target_dimming = 128;
+    
+    // Start transition timer for relay
+    relay_transitioning = true;
+    relay_transition_time = millis();
+    relay_target_state = HIGH;
+    
+    Serial.print("[RELAY PROTECTION] Dimmer set to 0, waiting before opening relay\n");
+  } else {
+    // Already off, just ensure relay is open
+    digitalWrite(relayPin, HIGH);
+    relay_transitioning = false;
+  }
+}
+
+// Safe activation: relay on first, then ramp up dimmer
+void safeActivate(int new_dimming) {
+  target_dimming = new_dimming;
+  
+  if (digitalRead(relayPin) == HIGH) {
+    // Relay is currently open, need to close it first
+    Serial.print("[RELAY PROTECTION] Closing relay first\n");
+    
+
+    // Keep dimming at safe level until relay settles
+    dimming = 128; // Minimum safe value
+
+    digitalWrite(relayPin, LOW);
+    
+    // Start transition timer for dimmer
+    relay_transitioning = true;
+    relay_transition_time = millis();
+    relay_target_state = LOW;
+    
+
+  } else {
+    // Relay already closed, safe to change dimming directly
+    dimming = new_dimming;
+    relay_transitioning = false;
+  }
+}
+
+void handleRelayTransition() {
+  if (relay_transitioning) {
+    unsigned long elapsed = millis() - relay_transition_time;
+    
+    // Wait 100ms for relay contacts to settle
+    if (elapsed >= 100) {
+      if (relay_target_state == HIGH) {
+        // Complete deactivation sequence
+        digitalWrite(relayPin, HIGH);
+        Serial.print("[RELAY PROTECTION] Relay opened safely\n");
+      } else {
+        // Complete activation sequence
+        dimming = target_dimming;
+        Serial.print("[RELAY PROTECTION] Dimmer ramped up safely to ");
+        Serial.print(dimming);
+        Serial.print("\n");
+      }
+      relay_transitioning = false;
+    }
+  }
+}
+
+
+void getTemperature() {
+  char params[100];
+  char temperatureString[6];
+  WiFiClient clientTemp;
+  HTTPClient httpTemp;
+
+  float measure;
+  float temperature;
+
+  measure = analogRead(THERMISTORPIN);
+
+  //Serial.print("measure analog reading "); 
+  //Serial.println(measure);
+  
+  // convert the value to resistance
+  measure = 1023 / measure - 1;
+  measure = SERIESRESISTOR / measure;
+  //Serial.print("Thermistor resistance "); 
+  //Serial.println(measure);
+  
+  float steinhart;
+  steinhart = measure / THERMISTORNOMINAL;     // (R/Ro)
+  steinhart = log(steinhart);                  // ln(R/Ro)
+  steinhart /= BCOEFFICIENT;                   // 1/B * ln(R/Ro)
+  steinhart += 1.0 / (TEMPERATURENOMINAL + 273.15); // + (1/To)
+  steinhart = 1.0 / steinhart;                 // Invert
+
+  temperature = steinhart - 273.15;  // Temperature in degree celsius
+  Serial.print("Temperature = ");
+  Serial.print(temperature);
+  Serial.println(" degree celsius");
+  dtostrf(temperature, 4, 2, temperatureString);
+  snprintf(params, 100, "var=%s", temperatureString);
+  httpTemp.begin(clientTemp, serverUrl(serverIP, "/control-variable/")); // specifie the address
+  httpTemp.addHeader("Content-Type", "application/x-www-form-urlencoded");
+  httpTemp.POST(params);    
+  httpTemp.end();
+  timer_temperature = millis();
+}
+
+void loop() {
+  handleRelayTransition();
+  // wait for WiFi connection
+  if ((WiFi.status() == WL_CONNECTED)) {
+    if (!server_found) {
+      scanStep();
+    } else {
+      // Update alpha (wait at least 1s after a failure)
+      if(millis() > timer + time_limit && millis() > timer_failure + 1000) {
+        update();
+      }
+      // Update temperature
+      if(millis() > timer_temperature + 120000) { // each 2min = 120000ms
+        getTemperature();
+      }
+    }
+  } else {
+    // check WiFi Status and disconnect if necessary
+    if (millis() > timer_wifi + 300000) { // each 5min if it fails
+      Serial.println("[WIFI] Reconnecting to WiFi...");
+      WiFi.disconnect();
+      initWiFi();
+    }
+  }
+  // stop each hour to prevent failure
+  if(millis() > timer_prevent_failure + 3600000) {
+    dimming = 128;
+    digitalWrite(relayPin, HIGH);
+    timer_prevent_failure = millis();
+  }
+}
