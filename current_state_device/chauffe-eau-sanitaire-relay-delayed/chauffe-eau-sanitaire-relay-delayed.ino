@@ -13,7 +13,7 @@
 int PSM = 05; // D1
 int ZC = 04; // D2  
 int relayPin = 12; // D6 (14 corresponding to D5 on some devices) 
-int dimming = 128;  // Dimming level (0-128)  0 = ON, 128 = OFF
+volatile int dimming = 128;  // Dimming level (0-128)  0 = ON, 128 = OFF. Read by the interrupts
 
 // Relay levels on this board, same as chauffe-eau-sanitaire.ino: HIGH closes the relay
 const uint8_t RELAY_OPEN = LOW;    // heater off
@@ -25,7 +25,8 @@ int target_dimming = 128;
 uint8_t relay_target_state = RELAY_OPEN;
 
 
-void ICACHE_RAM_ATTR zero_crosss_int(void);
+void IRAM_ATTR zero_crosss_int(void);
+void IRAM_ATTR triac_timer_int(void);
 
 // WiFi Parameters
 const char* ssid = SSID;
@@ -90,6 +91,7 @@ void initWiFi() {
     digitalWrite(LED_BUILTIN, LOW);
     delay(1000);
   }
+  digitalWrite(LED_BUILTIN, HIGH); // LED off: connected
   Serial.printf("[WIFI] Connected as %s, IP %s\n", WiFi.hostname().c_str(), WiFi.localIP().toString().c_str());
   timer_wifi = millis();
 }
@@ -97,6 +99,7 @@ void initWiFi() {
 void setup() {
 
   Serial.begin(115200);
+  pinMode(LED_BUILTIN, OUTPUT); // on-board LED, lit while connecting to the WiFi (LOW = on)
   loadServerIP();
   initWiFi();
   // Started once: it restarts by itself when the WiFi reconnects
@@ -105,16 +108,27 @@ void setup() {
   } else {
     Serial.print("[MDNS] Start failed\n");
   }
-  digitalWrite(LED_BUILTIN, HIGH); 
   
   
   dimming = 128;
   pinMode(PSM, OUTPUT);// Set AC Load pin as output
+  // timer1 fires the triac (triac_timer_int), one shot each time a delay is written
+  timer1_isr_init();
+  timer1_attachInterrupt(triac_timer_int);
+  timer1_enable(TIM_DIV16, TIM_EDGE, TIM_SINGLE);
   attachInterrupt(digitalPinToInterrupt(ZC), zero_crosss_int, RISING);  // Choose the zero cross interrupt
 
   pinMode(relayPin, OUTPUT);
   digitalWrite(relayPin, RELAY_OPEN);
 }
+
+// Triac firing without waiting inside an interrupt: the zero crossing starts
+// timer1, which fires the triac once the off part of the half-cycle is over,
+// then ends the gate pulse 100 us later.
+const uint32_t TIMER1_TICKS_PER_US = 5; // timer1 runs at 80 MHz / 16 (TIM_DIV16)
+const uint32_t GATE_PULSE_US = 100;     // triac gate pulse
+enum TriacStep : uint8_t { TRIAC_IDLE, TRIAC_WAITING, TRIAC_PULSE };
+volatile TriacStep triac_step = TRIAC_IDLE;
 
 // the interrupt function must take no parameters and return nothing
 void zero_crosss_int()  // function to be fired at the zero crossing to dim the light
@@ -123,13 +137,29 @@ void zero_crosss_int()  // function to be fired at the zero crossing to dim the 
   // Every zerocrossing thus: (50Hz)-> 10ms (1/2 Cycle) For 60Hz => 8.33ms (10.000/120)
   // 10ms=10000us
   // (10000us - 10us) / 128 = 75 (Approx) For 60Hz =>65
+  digitalWrite(PSM, LOW); // a gate pulse never runs into the next half-cycle
+  int level = dimming;
+  if (level >= 128) {
+    triac_step = TRIAC_IDLE; // off: the triac is not fired at all
+    return;
+  }
+  triac_step = TRIAC_WAITING;
+  timer1_write(75 * level * TIMER1_TICKS_PER_US); // Off cycle. For 60Hz =>65
+}
 
-  int dimtime = (75*dimming);    // For 60Hz =>65    
-  delayMicroseconds(dimtime);    // Off cycle
-  digitalWrite(PSM, HIGH);   // triac firing
-  delayMicroseconds(100);         // triac On propogation delay (for 60Hz use 8.33)
-  digitalWrite(PSM, LOW);    // triac Off
-  //Serial.print("Trig\n");
+// Fired by timer1: first fires the triac, then ends the gate pulse.
+// Any other call only ends the pulse, so a late timer or a switch-off
+// since the zero crossing never fires the triac.
+void triac_timer_int()
+{
+  if (triac_step == TRIAC_WAITING && dimming < 128) {
+    digitalWrite(PSM, HIGH);   // triac firing
+    triac_step = TRIAC_PULSE;
+    timer1_write(GATE_PULSE_US * TIMER1_TICKS_PER_US);
+  } else {
+    digitalWrite(PSM, LOW);    // triac Off
+    triac_step = TRIAC_IDLE;
+  }
 }
 
 // Load the last discovered address, keep the default if there is none
