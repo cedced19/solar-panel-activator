@@ -8,7 +8,19 @@
 #include <ArduinoJson.h>
 #include <EEPROM.h>
 #include <ESP8266mDNS.h>
+#include <ArduinoOTA.h>
+#include <ESP8266WebServer.h>
+#include <ESP8266HTTPUpdateServer.h>
 #include "config.h"
+
+#ifndef OTA_PASSWORD
+#error "Add #define OTA_PASSWORD \"...\" to config.h: it protects uploads over WiFi"
+#endif
+const uint16_t OTA_PORT = 8266; // Arduino IDE default
+// Upload page at http://<board>/update, with UPDATE_USER and OTA_PASSWORD
+const char* UPDATE_USER = "admin";
+ESP8266WebServer webServer(80);
+ESP8266HTTPUpdateServer httpUpdater(true); // true: log the upload on Serial
 
 int PSM = 05; // D1
 int ZC = 04; // D2  
@@ -108,6 +120,7 @@ void setup() {
   } else {
     Serial.print("[MDNS] Start failed\n");
   }
+  setupOTA();
   
   
   dimming = 128;
@@ -160,6 +173,39 @@ void triac_timer_int()
     digitalWrite(PSM, LOW);    // triac Off
     triac_step = TRIAC_IDLE;
   }
+}
+
+// Uploads over WiFi, two ways, both protected by OTA_PASSWORD (config.h):
+// - Arduino IDE: the board appears under Tools > Port. The PC firewall must
+//   let the board connect back to it.
+// - Browser: http://<board>/update, user UPDATE_USER, then send the .bin made
+//   by Sketch > Export compiled Binary. Works through any PC firewall.
+void setupOTA() {
+  // Both ways call this once the password is checked, before writing anything.
+  // loop() stops while the new sketch is written: switch the heater off first
+  Update.onStart([]() {
+    Serial.print("[UPDATE] Upload starting: switching off\n");
+    safeDeactivate();
+    while (relay_transitioning) {
+      handleRelayTransition();
+      delay(10);
+    }
+  });
+
+  ArduinoOTA.setPort(OTA_PORT);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.onEnd([]() {
+    Serial.print("[OTA] Upload done: restarting\n");
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
+    Serial.printf("[OTA] Upload failed (error %u), carrying on\n", (unsigned)error);
+  });
+  ArduinoOTA.begin(false);            // mDNS is already started, with HOSTNAME
+  MDNS.enableArduino(OTA_PORT, true); // announce it to the IDE, password required
+
+  httpUpdater.setup(&webServer, "/update", UPDATE_USER, OTA_PASSWORD);
+  webServer.begin();
+  MDNS.addService("http", "tcp", 80);
 }
 
 // Load the last discovered address, keep the default if there is none
@@ -421,6 +467,8 @@ void getTemperature() {
 
 void loop() {
   MDNS.update(); // answers the .local name queries
+  ArduinoOTA.handle(); // uploads from the Arduino IDE
+  webServer.handleClient(); // upload page
   handleRelayTransition();
   // wait for WiFi connection
   if ((WiFi.status() == WL_CONNECTED)) {
